@@ -60,11 +60,7 @@ def test_sant_mvp_forward_and_backward(segmentation_mode: str):
         assert torch.allclose(assignment.sum(dim=1), torch.ones_like(assignment.sum(dim=1)), atol=1e-4)
         assert (assignment.sum(dim=-1) > 0).all()
     elif segmentation_mode == "fixed":
-        assert out["assignment"] is not None
-        assignment = out["assignment"]
-        assert torch.isfinite(assignment).all()
-        assert assignment.ndim == 3
-        assert torch.allclose(assignment.sum(dim=1), torch.ones_like(assignment.sum(dim=1)), atol=1e-4)
+        assert out["assignment"] is None
     else:
         assert out["assignment"] is None
     loss, metrics = sant_loss(out, cfg)
@@ -129,6 +125,8 @@ def test_benchmark_single_step_cpu_hard_and_soft():
         elif mode == "fixed":
             assert diag["effective_event_count"] is not None
             assert diag["monotonic_violation_rate"] is not None
+            assert diag["monotonic_violation_rate"] == 0.0
+            assert diag["frame_coverage_mean"] is not None
         else:
             assert diag["effective_event_count"] is None
 

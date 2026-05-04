@@ -6,7 +6,7 @@ from typing import Any
 
 import torch
 
-from benchmark import _prepare_config, _resolve_device, load_config, set_seed
+from benchmark import _prepare_config, _resolve_device, load_config, load_waveform_for_profile, set_seed
 from sant.losses import sant_loss
 from sant.model import SANTMVP
 
@@ -14,7 +14,8 @@ from sant.model import SANTMVP
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Profile one SANT train step with torch.profiler.")
     parser.add_argument("--config", type=str, default="configs/sant_mvp.yaml")
-    parser.add_argument("--mode", type=str, choices=["hard", "soft"], default=None)
+    parser.add_argument("--mode", type=str, choices=["hard", "soft", "fixed"], default=None)
+    parser.add_argument("--input-source", type=str, choices=["synthetic", "dataset"], default="synthetic")
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--seconds", type=float, default=None)
     parser.add_argument("--device", type=str, choices=["auto", "cpu", "cuda"], default="auto")
@@ -47,13 +48,9 @@ def main() -> None:
     torch.set_num_threads(int(cfg.get("num_threads", 1)))
 
     device = _resolve_device(cfg)
-    sample_rate = int(cfg.get("sample_rate", 16000))
-    seconds = float(cfg.get("seconds", 1.0))
-    batch_size = int(cfg.get("batch_size", 4))
-    n_samples = max(1, int(round(sample_rate * seconds)))
-    waveform = torch.randn(batch_size, n_samples, device=device)
+    waveform = load_waveform_for_profile(cfg, device=device, input_source=str(args.input_source))
 
-    model = SANTMVP(sample_rate=sample_rate, **cfg["model"]).to(device)
+    model = SANTMVP(sample_rate=int(cfg.get("sample_rate", 16000)), **cfg["model"]).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("learning_rate", 5e-4)), weight_decay=1e-4)
     model.train()
 

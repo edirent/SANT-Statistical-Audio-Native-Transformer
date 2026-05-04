@@ -63,6 +63,48 @@ class EventStatsEncoder(nn.Module):
             "boundaries": boundaries,
         }
 
+    def forward_shared_cuts(self, feat: torch.Tensor, cuts: list[int]) -> dict[str, torch.Tensor]:
+        """Same as forward when every batch item uses the same boundary list (vectorized over batch)."""
+        if feat.ndim != 3:
+            raise ValueError(f"feat must have shape [batch, frames, channels], got {tuple(feat.shape)}")
+        batch, frames, channels = feat.shape
+        device, dtype = feat.device, feat.dtype
+        starts = torch.tensor(cuts[:-1], device=device, dtype=torch.long)
+        ends = torch.tensor(cuts[1:], device=device, dtype=torch.long)
+        e_count = int(starts.numel())
+        means: list[torch.Tensor] = []
+        variances: list[torch.Tensor] = []
+        durs: list[torch.Tensor] = []
+        durations = feat.new_zeros(batch, e_count)
+        for e in range(e_count):
+            s = int(max(0, min(frames, starts[e].item())))
+            en = int(max(s, min(frames, ends[e].item())))
+            if en <= s:
+                en = min(s + 1, frames)
+            seg = feat[:, s:en, :]
+            means.append(seg.mean(dim=1))
+            variances.append(seg.var(dim=1, unbiased=False).clamp_min(1e-5))
+            le = max(1, en - s)
+            durs.append(torch.full((batch, 1, 1), le / max(frames, 1), device=device, dtype=dtype))
+            durations[:, e] = float(le)
+        mean_st = torch.stack(means, dim=1)
+        var_st = torch.stack(variances, dim=1)
+        dur_st = torch.cat(durs, dim=1)
+        raw_stats = torch.cat([mean_st, torch.log(var_st), dur_st], dim=-1)
+        event_mask = torch.ones(batch, e_count, dtype=torch.bool, device=device)
+        params = self.proj(raw_stats)
+        mu, logvar = params.chunk(2, dim=-1)
+        logvar = logvar.clamp(min=-6.0, max=4.0)
+        boundaries = [list(cuts) for _ in range(batch)]
+        return {
+            "mu": mu,
+            "logvar": logvar,
+            "raw_stats": raw_stats,
+            "event_mask": event_mask,
+            "durations": durations,
+            "boundaries": boundaries,
+        }
+
 
 class SoftEventTokenizer(nn.Module):
     """Differentiable event tokenizer from frame-wise boundary logits."""

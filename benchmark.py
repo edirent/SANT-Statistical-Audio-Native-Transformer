@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import random
 import statistics
 import time
@@ -19,6 +20,130 @@ from sant.losses import sant_loss
 from sant.model import SANTMVP
 
 EPS = 1e-8
+
+DIAGNOSTIC_KEYS: tuple[str, ...] = (
+    "assignment_entropy_mean",
+    "assignment_entropy_std",
+    "assignment_overlap_mean",
+    "effective_event_count",
+    "monotonic_violation_rate",
+    "frame_coverage_mean",
+    "frame_coverage_std",
+    "frame_coverage_min",
+    "frame_coverage_max",
+    "assignment_peak_mean",
+    "assignment_peak_std",
+    "assignment_mass_mean",
+    "assignment_mass_std",
+)
+
+
+def _empty_diagnostics() -> dict[str, float | None]:
+    return {k: None for k in DIAGNOSTIC_KEYS}
+
+
+def _fixed_shared_cut_diagnostics_analytic(cuts: list[int], frames: int) -> dict[str, float | None]:
+    """Disjoint uniform segments: no dense assignment tensor; exact monotonicity and coverage."""
+    if len(cuts) < 2:
+        return _empty_diagnostics()
+    lengths = [max(0, cuts[i + 1] - cuts[i]) for i in range(len(cuts) - 1)]
+    lengths = [max(1, L) for L in lengths]
+    entropies = [math.log(float(L)) for L in lengths]
+    peaks = [1.0 / float(L) for L in lengths]
+    centers = [(cuts[i] + cuts[i + 1] - 1) * 0.5 for i in range(len(cuts) - 1)]
+    mono_ok = all(centers[i] < centers[i + 1] for i in range(len(centers) - 1)) if len(centers) > 1 else True
+    cov = 1.0
+    mass_mean = float(statistics.fmean(lengths)) if lengths else 0.0
+    out: dict[str, float | None] = {
+        "assignment_entropy_mean": float(statistics.fmean(entropies)) if entropies else None,
+        "assignment_entropy_std": float(statistics.pstdev(entropies)) if len(entropies) > 1 else 0.0,
+        "assignment_overlap_mean": 0.0,
+        "effective_event_count": float(len(lengths)),
+        "monotonic_violation_rate": 0.0 if mono_ok else 1.0,
+        "frame_coverage_mean": cov,
+        "frame_coverage_std": 0.0,
+        "frame_coverage_min": cov,
+        "frame_coverage_max": cov,
+        "assignment_peak_mean": float(statistics.fmean(peaks)) if peaks else None,
+        "assignment_peak_std": float(statistics.pstdev(peaks)) if len(peaks) > 1 else 0.0,
+        "assignment_mass_mean": mass_mean,
+        "assignment_mass_std": float(statistics.pstdev([float(x) for x in lengths])) if len(lengths) > 1 else 0.0,
+    }
+    return out
+
+
+def segmentation_assignment_diagnostics(outputs: dict[str, Any], cfg: dict[str, Any]) -> dict[str, float | None]:
+    """Normalized-row diagnostics for soft; raw-row coverage/peak/mass; analytic path for fixed without dense A."""
+    mode = str(cfg.get("model", {}).get("segmentation_mode", "hard")).lower()
+    assignment = outputs.get("assignment")
+    boundaries = outputs.get("boundaries")
+
+    if assignment is not None:
+        a = assignment.detach().float()
+        mass_row = a.sum(dim=-1, keepdim=True).clamp_min(EPS)
+        p = a / mass_row
+        entropy = -(p * (p + EPS).log()).sum(dim=-1)
+        entropy_mean = float(entropy.mean().cpu())
+        entropy_std = float(entropy.std(unbiased=False).cpu())
+
+        bsz, events, frames = p.shape
+        if events > 1:
+            norm = torch.linalg.norm(p, dim=-1, keepdim=True).clamp_min(EPS)
+            normalized = p / norm
+            cosine = torch.matmul(normalized, normalized.transpose(1, 2))
+            off_diag = ~torch.eye(events, device=p.device, dtype=torch.bool).unsqueeze(0)
+            overlap_mean = float(cosine.masked_select(off_diag).mean().cpu())
+        else:
+            overlap_mean = 0.0
+
+        raw_mass = a.sum(dim=-1)
+        mass_threshold = max(1e-4, 1e-3 * frames)
+        effective_event_count = float((raw_mass > mass_threshold).float().sum(dim=-1).mean().cpu())
+
+        t = torch.arange(frames, device=p.device, dtype=p.dtype)[None, None, :]
+        expected_time = (p * t).sum(dim=-1)
+        if events > 1:
+            violations = (expected_time[:, :-1] >= expected_time[:, 1:]).float()
+            monotonic_violation_rate = float(violations.mean().cpu())
+        else:
+            monotonic_violation_rate = 0.0
+
+        frame_cov = a.sum(dim=1).flatten()
+        fc_mean = float(frame_cov.mean().cpu())
+        fc_std = float(frame_cov.std(unbiased=False).cpu()) if frame_cov.numel() > 1 else 0.0
+        fc_min = float(frame_cov.min().cpu())
+        fc_max = float(frame_cov.max().cpu())
+
+        peak = a.max(dim=-1).values
+        pk_mean = float(peak.mean().cpu())
+        pk_std = float(peak.std(unbiased=False).cpu()) if peak.numel() > 1 else 0.0
+
+        mass = raw_mass
+        ms_mean = float(mass.mean().cpu())
+        ms_std = float(mass.std(unbiased=False).cpu()) if mass.numel() > 1 else 0.0
+
+        return {
+            "assignment_entropy_mean": entropy_mean,
+            "assignment_entropy_std": entropy_std,
+            "assignment_overlap_mean": overlap_mean,
+            "effective_event_count": effective_event_count,
+            "monotonic_violation_rate": monotonic_violation_rate,
+            "frame_coverage_mean": fc_mean,
+            "frame_coverage_std": fc_std,
+            "frame_coverage_min": fc_min,
+            "frame_coverage_max": fc_max,
+            "assignment_peak_mean": pk_mean,
+            "assignment_peak_std": pk_std,
+            "assignment_mass_mean": ms_mean,
+            "assignment_mass_std": ms_std,
+        }
+
+    if mode == "fixed" and boundaries and len(boundaries) > 0:
+        cuts0 = boundaries[0]
+        if all(tuple(boundaries[b]) == tuple(cuts0) for b in range(len(boundaries))):
+            return _fixed_shared_cut_diagnostics_analytic(cuts0, int(outputs["features"].shape[1]))
+
+    return _empty_diagnostics()
 
 
 def load_config(path: str) -> dict[str, Any]:
@@ -52,53 +177,6 @@ def _summarize_ms(values_ms: list[float]) -> dict[str, float]:
         "p50_ms": float(xs[int(0.50 * (len(xs) - 1))]),
         "p90_ms": float(xs[int(0.90 * (len(xs) - 1))]),
         "p95_ms": float(xs[int(0.95 * (len(xs) - 1))]),
-    }
-
-
-def _soft_assignment_diagnostics(assignment: torch.Tensor | None) -> dict[str, float | None]:
-    if assignment is None:
-        return {
-            "assignment_entropy_mean": None,
-            "assignment_entropy_std": None,
-            "assignment_overlap_mean": None,
-            "effective_event_count": None,
-            "monotonic_violation_rate": None,
-        }
-
-    a = assignment.float()
-    # entropy over frame axis for each event vector A_{i,:}
-    entropy = -(a * (a + EPS).log()).sum(dim=-1)
-    entropy_mean = float(entropy.mean().detach().cpu())
-    entropy_std = float(entropy.std(unbiased=False).detach().cpu())
-
-    bsz, events, frames = a.shape
-    if events > 1:
-        norm = torch.linalg.norm(a, dim=-1, keepdim=True).clamp_min(EPS)
-        normalized = a / norm
-        cosine = torch.matmul(normalized, normalized.transpose(1, 2))
-        off_diag = ~torch.eye(events, device=a.device, dtype=torch.bool).unsqueeze(0)
-        overlap_mean = float(cosine.masked_select(off_diag).mean().detach().cpu())
-    else:
-        overlap_mean = 0.0
-
-    mass = a.sum(dim=-1)
-    mass_threshold = max(1e-4, 1e-3 * frames)
-    effective_event_count = float((mass > mass_threshold).float().sum(dim=-1).mean().detach().cpu())
-
-    t = torch.arange(frames, device=a.device, dtype=a.dtype)[None, None, :]
-    expected_time = (a * t).sum(dim=-1)
-    if events > 1:
-        violations = (expected_time[:, :-1] >= expected_time[:, 1:]).float()
-        monotonic_violation_rate = float(violations.mean().detach().cpu())
-    else:
-        monotonic_violation_rate = 0.0
-
-    return {
-        "assignment_entropy_mean": entropy_mean,
-        "assignment_entropy_std": entropy_std,
-        "assignment_overlap_mean": overlap_mean,
-        "effective_event_count": effective_event_count,
-        "monotonic_violation_rate": monotonic_violation_rate,
     }
 
 
@@ -146,7 +224,7 @@ def _gpu_only_step_cuda(
     return (
         phases,
         float(metrics["loss"]) if isinstance(metrics, dict) and "loss" in metrics else float(loss.detach().cpu()),
-        _soft_assignment_diagnostics(outputs.get("assignment")),
+        segmentation_assignment_diagnostics(outputs, cfg),
     )
 
 
@@ -178,8 +256,26 @@ def _gpu_only_step_cpu(
     return (
         phases,
         float(metrics["loss"]) if isinstance(metrics, dict) and "loss" in metrics else float(loss.detach().cpu()),
-        _soft_assignment_diagnostics(outputs.get("assignment")),
+        segmentation_assignment_diagnostics(outputs, cfg),
     )
+
+
+def load_waveform_for_profile(cfg: dict[str, Any], device: torch.device, input_source: str) -> torch.Tensor:
+    sample_rate = int(cfg.get("sample_rate", 16000))
+    seconds = float(cfg.get("seconds", 1.0))
+    batch_size = int(cfg.get("batch_size", 4))
+    n_samples = max(1, int(round(sample_rate * seconds)))
+    if str(input_source).lower() == "dataset":
+        data_cfg = cfg.get("data") or {}
+        if str(data_cfg.get("kind", "")).lower() != "audio_folder":
+            raise ValueError("profile input-source dataset requires data.kind == audio_folder")
+        ds = build_train_dataset(cfg)
+        if len(ds) < batch_size:
+            raise ValueError(f"Need at least batch_size={batch_size} audio files, found {len(ds)}")
+        loader = DataLoader(ds, batch_size=batch_size, shuffle=False, drop_last=True, num_workers=0)
+        batch = next(iter(loader))
+        return batch["waveform"].to(device)
+    return torch.randn(batch_size, n_samples, device=device)
 
 
 def _merge_io_and_gpu_phases(gpu_phases: dict[str, float], data_loading_ms: float) -> dict[str, float]:
@@ -329,13 +425,7 @@ def run_benchmark(
         "step_total_ms": [],
     }
     timed_losses: list[float] = []
-    diag_history: dict[str, list[float]] = {
-        "assignment_entropy_mean": [],
-        "assignment_entropy_std": [],
-        "assignment_overlap_mean": [],
-        "effective_event_count": [],
-        "monotonic_violation_rate": [],
-    }
+    diag_history: dict[str, list[float]] = {k: [] for k in DIAGNOSTIC_KEYS}
 
     for step in range(total_steps):
         data_loading_ms = 0.0
@@ -389,7 +479,8 @@ def run_benchmark(
             timed_phase_history["end_to_end_step_ms"].append(phases["end_to_end_step_ms"])
             timed_phase_history["step_total_ms"].append(phases["step_total_ms"])
             timed_losses.append(loss_value)
-            for key, value in diagnostics.items():
+            for key in DIAGNOSTIC_KEYS:
+                value = diagnostics.get(key)
                 if value is not None:
                     diag_history[key].append(float(value))
 

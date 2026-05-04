@@ -35,6 +35,15 @@ class EventFrameDecoder(nn.Module):
                 out[b, start:end] = pred_event_feat[b, e]
         return out
 
+    def forward_from_segment_ids(self, event_h: torch.Tensor, segment_ids: torch.Tensor) -> torch.Tensor:
+        """Vectorized frame reconstruction: segment_ids[t] is event index for frame t (shared across batch)."""
+        pred = self.to_feature(event_h)
+        batch, num_events, channels = pred.shape
+        frames = int(segment_ids.numel())
+        sid = segment_ids.long().clamp(0, num_events - 1)
+        idx = sid.view(1, frames, 1).expand(batch, frames, channels)
+        return torch.gather(pred, dim=1, index=idx)
+
 
 class SoftEventFrameDecoder(nn.Module):
     """Maps event embeddings to frames with a soft event assignment matrix."""
@@ -51,21 +60,6 @@ class SoftEventFrameDecoder(nn.Module):
     def forward(self, event_h: torch.Tensor, assignment: torch.Tensor) -> torch.Tensor:
         pred_event_feat = self.to_feature(event_h)
         return torch.einsum("bef,bec->bfc", assignment, pred_event_feat)
-
-
-def _assignment_from_hard_boundaries(
-    boundaries: list[list[int]], batch: int, frames: int, device: torch.device, dtype: torch.dtype
-) -> torch.Tensor:
-    """One-hot over events per frame for disjoint hard segments (diagnostics / monotonic loss)."""
-    num_events = len(boundaries[0]) - 1
-    a = torch.zeros(batch, num_events, frames, device=device, dtype=dtype)
-    for b in range(batch):
-        cuts = boundaries[b]
-        for e, (start, end) in enumerate(zip(cuts[:-1], cuts[1:])):
-            start = int(max(0, min(frames, start)))
-            end = int(max(start, min(frames, end)))
-            a[b, e, start:end] = 1.0
-    return a
 
 
 class SANTMVP(nn.Module):
@@ -149,8 +143,13 @@ class SANTMVP(nn.Module):
                 target_events_per_second=self.target_events_per_second,
                 min_event_frames=self.min_event_frames,
             )
-            tok = self.tokenizer(feat, boundaries)
-            assignment = _assignment_from_hard_boundaries(boundaries, batch, frames, feat.device, feat.dtype)
+            cuts0 = boundaries[0]
+            shared = all(tuple(boundaries[b]) == tuple(cuts0) for b in range(batch))
+            if shared:
+                tok = self.tokenizer.forward_shared_cuts(feat, cuts0)
+            else:
+                tok = self.tokenizer(feat, boundaries)
+            assignment = None
         else:
             target_events = self._target_events(frames)
             tok = self.soft_tokenizer(feat, boundary_logits, target_events=target_events)
@@ -165,7 +164,14 @@ class SANTMVP(nn.Module):
         pred_stats_params = self.stats_head(h)
         pred_stats_mu, pred_stats_logvar = pred_stats_params.chunk(2, dim=-1)
         pred_stats_logvar = pred_stats_logvar.clamp(min=-6.0, max=4.0)
-        if self.segmentation_mode in {"hard", "fixed"}:
+        if self.segmentation_mode == "fixed":
+            cuts0 = boundaries[0]
+            starts = torch.tensor(cuts0[:-1], device=feat.device, dtype=torch.long)
+            ends = torch.tensor(cuts0[1:], device=feat.device, dtype=torch.long)
+            lengths = ends - starts
+            segment_ids = torch.repeat_interleave(torch.arange(lengths.numel(), device=feat.device), lengths)
+            recon_feat = self.decoder.forward_from_segment_ids(h, segment_ids)
+        elif self.segmentation_mode == "hard":
             recon_feat = self.decoder(h, boundaries, frames=frames)
         else:
             assert assignment is not None
