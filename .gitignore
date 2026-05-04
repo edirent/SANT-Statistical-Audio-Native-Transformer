@@ -1,0 +1,65 @@
+# --- Python / tooling ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.env
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+.eggs/
+dist/
+build/
+pip-wheel-metadata/
+.vendor/
+
+# --- IDE / OS ---
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# --- SANT runs (checkpoints, benchmarks, profiler — large) ---
+runs/
+
+# --- PyTorch profiler / trace dumps (often huge even outside runs/) ---
+*.pt.trace.json
+
+# --- Model checkpoints anywhere in repo ---
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# --- Nested git metadata under data (do not commit raw .git trees as files) ---
+data/**/.git/
+
+# --- FSDD / dataset checkouts (often a full nested git clone + WAVs; keep out of this repo) ---
+/data/real/fsdd/
+
+# --- Misc large / generated (audio + archives; keep code + small YAML/MD) ---
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.npz
+*.npy
+*.h5
+*.hdf5
+*.onnx
+*.tensorboard
+logs/
+wandb/

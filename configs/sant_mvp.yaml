@@ -1,0 +1,35 @@
+seed: 7
+device: cpu
+num_threads: 1
+run_dir: runs/sant_mvp
+
+# CPU smoke configuration. Scale these up only after the test passes.
+sample_rate: 8000
+seconds: 0.25
+batch_size: 1
+num_workers: 0
+num_samples: 16
+train_steps: 3
+learning_rate: 0.0005
+
+model:
+  n_fft: 128
+  hop_length: 64
+  win_length: 128
+  segment_hidden: 32
+  target_events_per_second: 20
+  min_event_frames: 2
+  latent_dim: 16
+  model_dim: 32
+  num_heads: 4
+  num_layers: 1
+  dropout: 0.1
+  info_geo_alpha: 0.05
+  segmentation_mode: hard
+
+loss:
+  recon_weight: 1.0
+  stats_nll_weight: 0.15
+  boundary_entropy_weight: 0.002
+  boundary_rate_weight: 0.01
+  duration_weight: 0.001
